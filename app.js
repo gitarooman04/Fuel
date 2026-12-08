@@ -161,9 +161,11 @@ function hitToFood(h) {
   return { code: String(h.code), key: String(h.code), name, brand: cleanBrand(h.brands), needsLookup: true, source: 'off' };
 }
 async function offSearch(q, auOnly) {
-  const query = auOnly ? `${q} countries_tags:"en:australia"` : q;
+  const get = query => fetch(`${OFF_SEARCH}?${new URLSearchParams({ q: query, page_size: '30', fields: SEARCH_FIELDS })}`);
   try {
-    const r = await fetch(`${OFF_SEARCH}?${new URLSearchParams({ q: query, page_size: '30', fields: SEARCH_FIELDS })}`);
+    // the country filter goes inside the query (field name since Search-a-licious 2.0: countries)
+    let r = await get(auOnly ? `${q} countries:"en:australia"` : q);
+    if (!r.ok && auOnly) r = await get(q); // if the filter is ever rejected, search everywhere instead
     if (!r.ok) throw new Error('status ' + r.status);
     const j = await r.json();
     const out = (j.hits || []).map(hitToFood).filter(Boolean);
