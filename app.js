@@ -142,12 +142,43 @@ async function offLookup(code) {
   const f = offToFood(j.product, code);
   return f && (hasM(f.per100) || hasM(f.perServe)) ? f : null;
 }
+// Text search uses Open Food Facts' newer search service (Search-a-licious). The old
+// /cgi/search.pl endpoint is rate-limited and has been returning errors, so it's only a fallback.
+const OFF_SEARCH = 'https://search.openfoodfacts.org/search';
+const SEARCH_FIELDS = 'code,product_name,product_name_en,brands,serving_size,serving_quantity,nutriments';
+function cleanBrand(b) {
+  const first = Array.isArray(b) ? b[0] : String(b || '').split(',')[0];
+  return String(first || '').replace(/^[a-z]{2}:/i, '').replace(/-/g, ' ').trim().replace(/\b\w/g, c => c.toUpperCase());
+}
+function hitToFood(h) {
+  if (!h || !h.code) return null;
+  const name = typeof h.product_name === 'string' ? h.product_name : (h.product_name_en || (h.product_name && (h.product_name.en || Object.values(h.product_name)[0])) || '');
+  const p = { ...h, product_name: name, brands: cleanBrand(h.brands) };
+  const f = h.nutriments ? offToFood(p, h.code) : null;
+  if (f && (hasM(f.per100) || hasM(f.perServe))) { f.brand = cleanBrand(h.brands); return f; }
+  if (!name) return null;
+  // no nutrition in the search result: fetch the full product when it's tapped
+  return { code: String(h.code), key: String(h.code), name, brand: cleanBrand(h.brands), needsLookup: true, source: 'off' };
+}
 async function offSearch(q, auOnly) {
-  const params = new URLSearchParams({ search_terms: q, search_simple: '1', action: 'process', json: '1', page_size: '25',
-    fields: 'code,product_name,product_name_en,brands,serving_size,serving_quantity,nutriments' });
+  const query = auOnly ? `${q} countries_tags:"en:australia"` : q;
+  try {
+    const r = await fetch(`${OFF_SEARCH}?${new URLSearchParams({ q: query, page_size: '30', fields: SEARCH_FIELDS })}`);
+    if (!r.ok) throw new Error('status ' + r.status);
+    const j = await r.json();
+    const out = (j.hits || []).map(hitToFood).filter(Boolean);
+    // nutrition-complete products first
+    return out.sort((a, b) => (a.needsLookup ? 1 : 0) - (b.needsLookup ? 1 : 0));
+  } catch (e) {
+    return legacySearch(q, auOnly);
+  }
+}
+async function legacySearch(q, auOnly) {
+  const params = new URLSearchParams({ search_terms: q, search_simple: '1', action: 'process', json: '1', page_size: '25', fields: SEARCH_FIELDS });
   if (auOnly) { params.set('tagtype_0', 'countries'); params.set('tag_contains_0', 'contains'); params.set('tag_0', 'australia'); }
-  const r = await fetch(`${OFF}/cgi/search.pl?${params}`);
-  if (!r.ok) throw new Error('Search failed (' + r.status + ') — Open Food Facts limits searches to about 10 a minute.');
+  let r;
+  try { r = await fetch(`${OFF}/cgi/search.pl?${params}`); } catch { r = null; }
+  if (!r || !r.ok) throw new Error("The food database isn't answering right now. Try again in a minute — or scan the barcode, which uses a different, more reliable service.");
   const j = await r.json();
   return (j.products || []).map(p => offToFood(p, p.code)).filter(f => f && (hasM(f.per100) || hasM(f.perServe)));
 }
@@ -522,7 +553,7 @@ function renderWeek() {
 const isRecipe = f => f.source === 'recipe';
 function foodSub(f) {
   if (isRecipe(f)) return [hasM(f.perServe) ? `${fmt(f.perServe.kcal)} kcal / serve` : '', f.servings ? `makes ${r1(f.servings)}` : '', f.cookedG ? 'log by serve or grams' : ''].filter(Boolean).join(' · ');
-  const base = hasM(f.perServe) ? `${fmt(f.perServe.kcal)} kcal / serve` : hasM(f.per100) ? `${fmt(f.per100.kcal)} kcal / 100g` : '';
+  const base = f.needsLookup ? 'tap for nutrition' : hasM(f.perServe) ? `${fmt(f.perServe.kcal)} kcal / serve` : hasM(f.per100) ? `${fmt(f.per100.kcal)} kcal / 100g` : '';
   return [f.source === 'recipe' ? '🍲 Recipe' : f.brand, base, f.code ? '▥' : ''].filter(Boolean).join(' · ');
 }
 function sortedFoods(filter, kind) {
@@ -615,6 +646,7 @@ function renderSheet() {
       h += `<form id="searchForm" class="row" style="margin-bottom:6px"><input id="searchQ" placeholder="e.g. Chobani Fit vanilla" value="${esc(s.q)}" style="flex:3"><button class="btn" style="flex:1" ${s.busy ? 'disabled' : ''}>${s.busy ? '<span class="spin"></span>' : 'Search'}</button></form>
         <label class="note" style="display:flex;gap:8px;align-items:center;margin-bottom:8px"><input type="checkbox" id="auOnly" ${s.auOnly ? 'checked' : ''} style="width:18px;height:18px"> Australian products only</label>${errHtml()}`;
       if (!s.busy && s.searched && !s.results.length && !s.error) h += `<p class="note">No results. Try fewer words, untick “Australian only”, or scan/photograph it instead.</p>`;
+      if (!s.busy && s.searched && state.settings.apiKey && s.q) h += `<button class="link" data-action="search-to-describe">✨ Can't find it? Estimate “${esc(s.q)}” with Claude</button>`;
       s.results.forEach((f, i) => { h += `<button class="item" data-action="pick-result" data-i="${i}"><div class="nm"><div>${esc(f.name)}</div><div class="mac">${esc(foodSub(f))}</div></div><span class="chev">›</span></button>`; });
       h += `<p class="note">Results from Open Food Facts, a free crowd-sourced database. Check the numbers against the pack.</p>`;
     } else {
@@ -905,7 +937,20 @@ document.addEventListener('click', async ev => {
     }
     case 'pick-cancel': closePicker(); break;
     case 'pick-food': { const f = state.foods[el.dataset.key]; if (f) showFood(f, 'tabs'); break; }
-    case 'pick-result': { const f = sheet.results[+el.dataset.i]; if (f) showFood(state.foods[f.key] || f, 'tabs'); break; }
+    case 'pick-result': {
+      const f = sheet.results[+el.dataset.i]; if (!f) break;
+      if (state.foods[f.key]) { showFood(state.foods[f.key], 'tabs'); break; }
+      if (!f.needsLookup) { showFood(f, 'tabs'); break; }
+      setView('busy', { busyTitle: 'Getting details', busyMsg: `Loading ${f.name}…`, photo: null });
+      try {
+        const full = await offLookup(f.code);
+        if (!sheet.open) break;
+        if (full) showFood(full, 'tabs');
+        else { setView('tabs', { tab: 'search' }); sheet.error = `${f.name} has no nutrition info in the database yet — scan it and photograph the label instead.`; renderSheet(); }
+      } catch (e) { setView('tabs', { tab: 'search' }); sheet.error = 'Couldn’t load that product — try again in a moment.'; renderSheet(); }
+      break;
+    }
+    case 'search-to-describe': { sheet.describeText = sheet.q; sheet.tab = 'quick'; sheet.error = ''; renderSheet(); break; }
     case 'amode': {
       const f = sheet.food, prev = sheet.mode, amt = num($('#amt').value);
       sheet.mode = el.dataset.mode;
