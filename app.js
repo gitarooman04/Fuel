@@ -87,6 +87,16 @@ function upsertFood(f) {
   saveFoods();
   return state.foods[key];
 }
+// Save a described / quick-added item as a reusable food (one serve = the values given).
+const slug = t => String(t).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || uid();
+function saveSimpleFood(it) {
+  const existing = Object.values(state.foods).find(f => !isRecipe(f) && f.name.toLowerCase() === String(it.name).toLowerCase());
+  const food = upsertFood({ key: existing ? existing.key : 'ai-' + slug(it.name), name: it.name, brand: existing ? existing.brand || '' : '',
+    perServe: { kcal: r1(it.kcal), p: r1(it.p), c: r1(it.c), f: r1(it.f) }, per100: existing ? existing.per100 || null : null,
+    servingG: existing ? existing.servingG || null : null, servingLabel: existing ? existing.servingLabel || '1 serve' : '1 serve', source: existing ? existing.source : 'described' });
+  touchFood(food.key);
+  return food.key;
+}
 function touchFood(key) {
   const f = state.foods[key]; if (!f) return;
   f.uses = (f.uses || 0) + 1; f.lastUsed = Date.now(); saveFoods();
@@ -654,6 +664,7 @@ function renderSheet() {
     } else {
       h += `<b>Quick add</b><div class="row" style="margin-top:8px"><label class="f">Name<input id="qName" placeholder="e.g. Coffee"></label></div>
         <div class="row"><label class="f">kcal<input id="qK" type="number" inputmode="decimal"></label><label class="f">Protein g<input id="qP" type="number" inputmode="decimal"></label><label class="f">Carbs g<input id="qC" type="number" inputmode="decimal"></label><label class="f">Fat g<input id="qF" type="number" inputmode="decimal"></label></div>
+        <label class="note" style="display:flex;gap:8px;align-items:center;margin-bottom:8px"><input type="checkbox" id="qSave" checked style="width:18px;height:18px"> Save to My foods (if it has a name)</label>
         <button class="btn" data-action="quick-add">${addLabel()}</button>
         <button class="btn ghost" data-action="new-food">Create a reusable food…</button>`;
       h += `<div style="margin-top:18px" id="aiEst"><b>✨ Snap or describe a meal</b>`;
@@ -670,7 +681,8 @@ function renderSheet() {
               <div class="row"><input class="drkc" type="number" inputmode="decimal" value="${r0(r.kcal)}" aria-label="kcal"><input class="drp" type="number" inputmode="decimal" value="${r0(r.p)}" aria-label="protein"><input class="drc" type="number" inputmode="decimal" value="${r0(r.c)}" aria-label="carbs"><input class="drf" type="number" inputmode="decimal" value="${r0(r.f)}" aria-label="fat"></div>
               <div class="note row" style="text-align:center"><span>kcal</span><span>P g</span><span>C g</span><span>F g</span></div></div>`;
           });
-          h += `<button class="btn" data-action="describe-add" style="margin-top:10px">${addLabel()}</button>`;
+          h += `<label class="note" style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" id="descSave" ${(s.saveDescribed ?? !s.mealPhoto) ? 'checked' : ''} style="width:18px;height:18px"> Save to My foods for next time</label>
+            <button class="btn" data-action="describe-add" style="margin-top:8px">${addLabel()}</button>`;
         }
       }
       h += `</div>`;
@@ -736,6 +748,7 @@ function renderSheet() {
         <div class="stepper"><button data-action="qty-dec" data-id="${id}" aria-label="One less" ${n <= 1 ? 'disabled' : ''}>−</button><span aria-live="polite">${n}</span><button data-action="qty-inc" data-id="${id}" aria-label="One more">+</button></div></div>
       <div class="note" style="font-weight:700;margin-bottom:6px">Move to</div>
       <div class="seg">${MEALS.map(m => `<button data-action="move-entry" data-id="${id}" data-meal="${m}" class="${e.meal === m ? 'on' : ''}">${esc(T.meals[m][0])}</button>`).join('')}</div>
+      ${e.foodKey && state.foods[e.foodKey] ? '' : `<button class="btn" data-action="save-entry" data-id="${id}">☆ Save to My foods</button>`}
       <button class="btn ghost" data-action="del-entry" data-id="${id}" style="color:var(--over)">Remove from ${esc(e.meal.toLowerCase())}</button>`;
   } else if (s.view === 'recipe') {
     const r = s.recipe, ing = r.ingredients || [];
@@ -1005,8 +1018,9 @@ document.addEventListener('click', async ev => {
       const p = num($('#qP').value), c = num($('#qC').value), f = num($('#qF').value);
       const kcal = num($('#qK').value) || p * 4 + c * 4 + f * 9;
       if (!kcal) return toast('Enter calories or macros');
-      if (sheet.picking) { addIngredients([{ name, kcal, p, c, f }]); break; }
-      updateDay(d => ({ ...d, entries: [...d.entries, { id: uid(), meal: sheet.meal, name, kcal, p, c, f }] }));
+      const foodKey = $('#qSave') && $('#qSave').checked && $('#qName').value.trim() ? saveSimpleFood({ name, kcal, p, c, f }) : undefined;
+      if (sheet.picking) { addIngredients([{ name, kcal, p, c, f, foodKey }]); break; }
+      updateDay(d => ({ ...d, entries: [...d.entries, { id: uid(), meal: sheet.meal, name, kcal, p, c, f, foodKey, amount: foodKey ? '1 serve' : undefined }] }));
       closeSheet(); toast('Added'); break;
     }
     case 'describe': {
@@ -1021,11 +1035,20 @@ document.addEventListener('click', async ev => {
         id: uid(), meal: sheet.meal, name: r.querySelector('.drn').value.trim() || 'Food',
         kcal: num(r.querySelector('.drkc').value), p: num(r.querySelector('.drp').value), c: num(r.querySelector('.drc').value), f: num(r.querySelector('.drf').value) }));
       if (!items.length) return toast('Nothing selected');
+      const saveIt = $('#descSave') ? $('#descSave').checked : false;
+      sheet.saveDescribed = saveIt;
+      if (saveIt) items.forEach(it => { it.foodKey = saveSimpleFood(it); it.amount = '1 serve'; });
       if (sheet.picking) { sheet.describeText = ''; sheet.describeRes = []; sheet.mealPhoto = null; addIngredients(items.map(({ id, meal, ...rest }) => rest)); break; }
       updateDay(d => ({ ...d, entries: [...d.entries, ...items] }));
       sheet.describeText = ''; sheet.describeRes = []; sheet.mealPhoto = null; closeSheet(); toast(`Added ${items.length} item${items.length > 1 ? 's' : ''}`); break;
     }
     case 'fkind': state.foodsKind = el.dataset.kind; state.foodsFilter = ''; render(); break;
+    case 'save-entry': {
+      const e = state.day.entries.find(x => x.id === el.dataset.id); if (!e) break;
+      const key = saveSimpleFood({ name: e.name, kcal: e.kcal, p: e.p, c: e.c, f: e.f });
+      updateDay(d => ({ ...d, entries: d.entries.map(x => x.id === e.id ? { ...x, foodKey: key } : x) }));
+      renderSheet(); toast('Saved to My foods'); break;
+    }
     case 'open-entry': setView('entry', { entryId: el.dataset.id }); break;
     case 'to-meal': setView('meal'); break;
     case 'move-entry': {
